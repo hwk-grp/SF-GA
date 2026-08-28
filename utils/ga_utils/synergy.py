@@ -22,18 +22,23 @@ def mol_to_fp(smiles: str) -> Optional[np.ndarray]:
 
 def compute_synergy_weight_vectors(fp, sg_matrix, og_matrix) -> Tuple[np.ndarray, np.ndarray]:
     if len(sg_matrix) > 0:
-        sg_weight = fp @ sg_matrix.astype(np.float32)
+        sg_weight = fp @ sg_matrix.astype(np.float32, copy=False)
     else:
         sg_weight = np.zeros(len(fp), dtype=np.float32)
 
     if len(og_matrix) > 0:
-        og_weight = fp @ og_matrix.astype(np.float32)
+        og_weight = fp @ og_matrix.astype(np.float32, copy=False)
     else:
         og_weight = np.zeros(len(fp), dtype=np.float32)
     return sg_weight, og_weight
 
 def synergy_scoring(fps, sg_weight, og_weight) -> ndarray[Any, dtype[Any]]:
-    fp = np.vstack(fps).astype(np.float32)
+    if isinstance(fps, np.ndarray) and fps.ndim == 2:
+        fp = fps.astype(np.float32, copy=False)
+    else:
+        fp = np.asarray(fps, dtype=np.float32)
+        if fp.ndim == 1:
+            fp = fp.reshape(1, -1)
     sg_scores = fp @ sg_weight
     og_scores = fp @ og_weight
     diff = sg_scores - og_scores

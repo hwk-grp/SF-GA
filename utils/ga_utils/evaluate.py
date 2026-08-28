@@ -1,38 +1,47 @@
-import numpy as np
+import os
+import sys
+from typing import Dict, List, Optional, Tuple
+
 from rdkit import Chem
-from rdkit.Chem import MACCSkeys
-import xgboost as xgb
 
-_model = None
+REPO_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.realpath(__file__))))
+if REPO_ROOT not in sys.path:
+    sys.path.insert(0, REPO_ROOT)
 
-def load_model():
-    global _model
-    if _model is None:
-        _model = xgb.XGBClassifier()
-        _model.load_model("model/xgboost_pgp.json")
-    return _model
 
-def generate_fingerprints(smiles_list):
-    maccs_fingerprints = []
-    for smiles in smiles_list:
+class PgpScorer:
+
+    def __init__(self, target: str = "nonsubs") -> None:
+        self.target = target
+        self.cache: Dict[str, float] = {}
+        self.scored: List[Tuple[int, str, float]] = []
+
+    @staticmethod
+    def canonicalize(smiles: Optional[str]) -> Optional[str]:
+        if not smiles or not smiles.strip():
+            return None
         mol = Chem.MolFromSmiles(smiles)
-        if mol is None:
-            continue
+        if mol is None or mol.GetNumAtoms() == 0:
+            return None
+        return Chem.MolToSmiles(mol, canonical=True)
 
-        maccs_fp = MACCSkeys.GenMACCSKeys(mol)
-        maccs_fingerprints.append(np.array(maccs_fp))
+    def score_list(self, smiles_list: List[str]) -> List[float]:
+        canon = [self.canonicalize(smi) for smi in smiles_list]
 
-    maccs_fingerprints = np.array(maccs_fingerprints)
-    return maccs_fingerprints
+        todo: List[str] = []
+        seen_this_batch: set = set()
+        for canonical in canon:
+            if canonical is None or canonical in self.cache or canonical in seen_this_batch:
+                continue
+            seen_this_batch.add(canonical)
+            todo.append(canonical)
 
-def cal_target_prob(molecules, target):
-    X = generate_fingerprints(molecules)
-    if len(X) == 0:
-        return np.array([])
+        if todo:
+            from utils.ensemble_predictor import predict
 
-    model = load_model()
-    if target == 'nonsubs':
-        prob = model.predict_proba(X)[:,0]
-    else:
-        prob = model.predict_proba(X)[:,1]
-    return np.array(prob)
+            for canonical, prob in zip(todo, predict(todo, target=self.target)):
+                score = float(prob)
+                self.cache[canonical] = score
+                self.scored.append((len(self.scored) + 1, canonical, score))
+
+        return [0.0 if canonical is None else self.cache[canonical] for canonical in canon]

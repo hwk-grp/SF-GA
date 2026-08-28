@@ -1,0 +1,11 @@
+SMILES
+COCO[C@@H]1CC(=O)OC[C@H](C)C(=O)O[C@@H](C(C)C)C(=O)N(C)[C@H]1Cc1ccccc1
+CC(C)[C@@H]1OC(=O)[C@@H](C)COC(=O)C[C@@H](O)[C@H](Cc2ccccc2)N(C)C1=O
+CCCCNC(=N)c1ccc(N2CCN(c3ccc(C(=N)NCCCC)cc3)CC2)cc1
+COc1cc2c(c(OC)c1OC)-c1ccc(OC)c(=O)cc1[C@@H](NC(C)=O)CC2
+CCN(CC)CCCNc1nncc2cc3c([nH]c4ccc(OC)cc43)c(C)c12
+CN(C)C(=O)N1CC(c2cc(F)ccc2F)=C[C@@]1(CCCN)c1ccccc1
+O=C1c2cccc(NCCCNCCO)c2C(=O)c2cccc(NCCCNCCO)c21
+CCCNCCOc1ccc(NC(=O)c2c[nH]c3c2C(=O)CCC3)cc1F
+CCOC(=O)C1=CN(Cc2ccccc2)c2ccccc2C1c1ccc(OC)c(OC)c1
+CC1(C)N=C(N)N=C(N)N1CCCCc1ccccc1

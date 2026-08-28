@@ -1,10 +1,46 @@
 import os
+import pickle
 import re
-from typing import Dict, FrozenSet, List, Optional, Tuple
+from functools import lru_cache
+from typing import Dict, FrozenSet, List, NamedTuple, Optional, Tuple
+import numpy as np
 import pandas as pd
 from rdkit import Chem
 from rdkit.Chem import BRICS
 from utils.ga_utils.synergy import mol_to_fp
+
+REPO_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.realpath(__file__))))
+FRAGMENT_DIR = os.path.join(REPO_ROOT, "fragments")
+
+
+
+class FragmentLibrary(NamedTuple):
+    name: str
+    smiles: np.ndarray
+    canonical: np.ndarray
+    isos: List[Tuple[int, ...]]
+    n_attach: np.ndarray
+    fp: np.ndarray
+
+    def __len__(self) -> int:
+        return len(self.smiles)
+
+
+LIBRARY_VARIANT = "full"
+LIBRARY_SUFFIX = {"full": "", "clean": "_clean"}
+
+
+def set_library_variant(variant: str) -> None:
+    if variant not in LIBRARY_SUFFIX:
+        raise ValueError(f"fragment library variant must be 'full' or 'clean', got {variant!r}")
+    global LIBRARY_VARIANT
+    LIBRARY_VARIANT = variant
+    load_fragment_library.cache_clear()
+    candidate_fragments.cache_clear()
+
+
+def library_path(frag_type: str) -> str:
+    return os.path.join(FRAGMENT_DIR, f"{frag_type}{LIBRARY_SUFFIX[LIBRARY_VARIANT]}.pkl")
 
 BRICS_COMPATIBILITY = {
     1:  {3, 5, 10},
@@ -24,25 +60,26 @@ BRICS_COMPATIBILITY = {
     16: {3, 5, 6, 8, 9, 10, 11, 13, 14, 15, 16},
 }
 
-def _are_compatible(brics_type1, brics_type2) -> bool:
+def are_compatible(brics_type1, brics_type2) -> bool:
     return brics_type2 in BRICS_COMPATIBILITY.get(brics_type1, set())
 
-def _canonical_without_atommap(smiles: str) -> Optional[str]:
+@lru_cache(maxsize=50000)
+def canonical_without_atommap(smiles: str) -> Optional[str]:
     mol = Chem.MolFromSmiles(smiles)
     if mol is None:
         return None
-    return _mol_to_smiles_without_atommap(mol, canonical=True)
+    return mol_to_smiles_without_atommap(mol, canonical=True)
 
-def _mol_to_smiles_without_atommap(mol: Chem.Mol, canonical: bool = True) -> str:
+def mol_to_smiles_without_atommap(mol: Chem.Mol, canonical: bool = True) -> str:
     out = Chem.Mol(mol)
     for atom in out.GetAtoms():
         atom.SetAtomMapNum(0)
     return Chem.MolToSmiles(out, canonical=canonical)
 
-def _fragment_smiles_without_atommap(mol: Chem.Mol) -> str:
+def fragment_smiles_without_atommap(mol: Chem.Mol) -> str:
     return re.sub(r":\d+(?=\])", "", Chem.MolToSmiles(mol, canonical=True))
 
-def _break_brics_bonds_with_ids(mol: Chem.Mol) -> Chem.Mol:
+def break_brics_bonds_with_ids(mol: Chem.Mol) -> Chem.Mol:
     rw = Chem.RWMol(mol)
 
     for bond_id, ((a1, a2), (l1, l2)) in enumerate(BRICS.FindBRICSBonds(mol), start=1):
@@ -65,7 +102,7 @@ def _break_brics_bonds_with_ids(mol: Chem.Mol) -> Chem.Mol:
     return rw.GetMol()
 
 
-def _dummy_atoms_with_bond_id(mol: Chem.Mol) -> List[Tuple[int, int, int, int]]:
+def dummy_atoms_with_bond_id(mol: Chem.Mol) -> List[Tuple[int, int, int, int]]:
     result = []
     for atom in mol.GetAtoms():
         if atom.GetAtomicNum() != 0:
@@ -81,46 +118,48 @@ def _dummy_atoms_with_bond_id(mol: Chem.Mol) -> List[Tuple[int, int, int, int]]:
         ))
     return result
 
-def _decompose_with_bond_ids(origin_smiles: str) -> List[dict]:
+@lru_cache(maxsize=10000)
+def decompose_with_bond_ids(origin_smiles: str) -> List[dict]:
     mol = Chem.MolFromSmiles(origin_smiles)
-    broken = _break_brics_bonds_with_ids(mol)
+    broken = break_brics_bonds_with_ids(mol)
     frags = Chem.GetMolFrags(broken, asMols=True, sanitizeFrags=True)
 
     frag_info = []
     for f in frags:
-        smi = _fragment_smiles_without_atommap(f)
+        smi = fragment_smiles_without_atommap(f)
         frag_info.append({
             "mol": f,
             "smiles": smi or "",
-            "canonical_nomap": _canonical_without_atommap(smi) if smi else None,
+            "canonical_nomap": canonical_without_atommap(smi) if smi else None,
         })
 
     return frag_info
 
+@lru_cache(maxsize=10000)
 def decompose_fragment(smiles: str) -> List[dict]:
     mol = Chem.MolFromSmiles(smiles)
     original_atom_count = mol.GetNumAtoms()
-    broken = _break_brics_bonds_with_ids(mol)
+    broken = break_brics_bonds_with_ids(mol)
 
     frag_atom_indices = Chem.GetMolFrags(broken, asMols=False, sanitizeFrags=False)
     frag_mols = Chem.GetMolFrags(broken, asMols=True, sanitizeFrags=True)
 
     frag_info: List[dict] = []
     for f, atom_indices in zip(frag_mols, frag_atom_indices):
-        smi = _fragment_smiles_without_atommap(f)
+        smi = fragment_smiles_without_atommap(f)
         original_atoms: FrozenSet[int] = frozenset(i for i in atom_indices if i < original_atom_count)
         frag_info.append({
             "mol": f,
             "smiles": smi,
-            "canonical_nomap": _canonical_without_atommap(smi) if smi else None,
+            "canonical_nomap": canonical_without_atommap(smi) if smi else None,
             "original_atoms": original_atoms,
         })
     return frag_info
 
-def _join_on_bond_id(mol_a: Chem.Mol, mol_b: Chem.Mol, bond_id: int) -> Optional[Chem.Mol]:
+def join_on_bond_id(mol_a: Chem.Mol, mol_b: Chem.Mol, bond_id: int) -> Optional[Chem.Mol]:
     bond_id = int(bond_id)
-    a_dummies = [(idx, nb) for idx, bid, _iso, nb in _dummy_atoms_with_bond_id(mol_a) if bid == bond_id]
-    b_dummies = [(idx, nb) for idx, bid, _iso, nb in _dummy_atoms_with_bond_id(mol_b) if bid == bond_id]
+    a_dummies = [(idx, nb) for idx, bid, _iso, nb in dummy_atoms_with_bond_id(mol_a) if bid == bond_id]
+    b_dummies = [(idx, nb) for idx, bid, _iso, nb in dummy_atoms_with_bond_id(mol_b) if bid == bond_id]
     if not a_dummies or not b_dummies:
         return None
 
@@ -139,7 +178,7 @@ def _join_on_bond_id(mol_a: Chem.Mol, mol_b: Chem.Mol, bond_id: int) -> Optional
     Chem.SanitizeMol(out)
     return out
 
-def _assign_bond_ids_to_replacement(rep: Chem.Mol, required: List[Tuple[int, int]]) -> Optional[Chem.Mol]:
+def assign_bond_ids_to_replacement(rep: Chem.Mol, required: List[Tuple[int, int]]) -> Optional[Chem.Mol]:
     rep_dummies = [
         (a.GetIdx(), int(a.GetIsotope() or 0))
         for a in rep.GetAtoms()
@@ -159,7 +198,7 @@ def _assign_bond_ids_to_replacement(rep: Chem.Mol, required: List[Tuple[int, int
         for dummy_idx, dummy_iso in rep_dummies:
             if dummy_idx in used:
                 continue
-            if not _are_compatible(dummy_iso, partner_iso):
+            if not are_compatible(dummy_iso, partner_iso):
                 continue
             used.add(dummy_idx)
             assignment[bid] = dummy_idx
@@ -177,20 +216,20 @@ def _assign_bond_ids_to_replacement(rep: Chem.Mol, required: List[Tuple[int, int
         rw.GetAtomWithIdx(int(dummy_idx)).SetAtomMapNum(int(bid))
     return rw.GetMol()
 
-def _find_fragment_in_decomp(frag_info: List[dict], remove_smiles: str) -> int:
-    remove_can = _canonical_without_atommap(remove_smiles)
+def find_fragment_in_decomp(frag_info: List[dict], remove_smiles: str) -> int:
+    remove_can = canonical_without_atommap(remove_smiles)
     return next(
         i for i, info in enumerate(frag_info)
         if info["canonical_nomap"] == remove_can
     )
 
 
-def _collect_partner_isos(
+def collect_partner_isos(
         frag_info: List[dict],
         remove_idx: int,
 ) -> List[Tuple[int, int]]:
 
-    removed_dummies = _dummy_atoms_with_bond_id(frag_info[remove_idx]["mol"])
+    removed_dummies = dummy_atoms_with_bond_id(frag_info[remove_idx]["mol"])
     if not removed_dummies:
         return []
 
@@ -202,7 +241,7 @@ def _collect_partner_isos(
         for j, info in enumerate(frag_info):
             if j == remove_idx:
                 continue
-            for _odx, obid, oiso, _onb in _dummy_atoms_with_bond_id(info["mol"]):
+            for _odx, obid, oiso, _onb in dummy_atoms_with_bond_id(info["mol"]):
                 if obid == bid:
                     partner_iso = int(oiso)
                     break
@@ -215,16 +254,20 @@ def _collect_partner_isos(
 
 
 def rebuild_fragment(origin: str, remove: str, replace: str, remove_idx: Optional[int] = None) -> Optional[str]:
-    frag_info = _decompose_with_bond_ids(origin)
+    frag_info = decompose_with_bond_ids(origin)
 
     if remove_idx is None:
-        remove_idx = _find_fragment_in_decomp(frag_info, remove)
+        remove_idx = find_fragment_in_decomp(frag_info, remove)
     else:
         remove_idx = int(remove_idx)
 
-    required = _collect_partner_isos(frag_info, remove_idx)
-    rep_mol = Chem.MolFromSmiles(replace)
-    rep_mol = _assign_bond_ids_to_replacement(rep_mol, required)
+    required = collect_partner_isos(frag_info, remove_idx)
+    rep_mol = Chem.MolFromSmiles(replace) if replace else None
+    if rep_mol is None:
+        return None
+    rep_mol = assign_bond_ids_to_replacement(rep_mol, required)
+    if rep_mol is None:
+        return None
 
     current = rep_mol
     remaining = [info["mol"] for i, info in enumerate(frag_info) if i != remove_idx]
@@ -232,14 +275,14 @@ def rebuild_fragment(origin: str, remove: str, replace: str, remove_idx: Optiona
     guard = 0
     while remaining and guard < 200:
         guard += 1
-        current_bids = {bid for _idx, bid, _iso, _nb in _dummy_atoms_with_bond_id(current) if bid > 0}
+        current_bids = {bid for _idx, bid, _iso, _nb in dummy_atoms_with_bond_id(current) if bid > 0}
         connected = False
         for k, frag_mol in enumerate(list(remaining)):
-            frag_bids = {bid for _idx, bid, _iso, _nb in _dummy_atoms_with_bond_id(frag_mol) if bid > 0}
+            frag_bids = {bid for _idx, bid, _iso, _nb in dummy_atoms_with_bond_id(frag_mol) if bid > 0}
             common = sorted(current_bids & frag_bids)
             if not common:
                 continue
-            joined = _join_on_bond_id(current, frag_mol, common[0])
+            joined = join_on_bond_id(current, frag_mol, common[0])
             if joined is None:
                 continue
             current = joined
@@ -265,9 +308,10 @@ def get_canonical_fragment(smiles: str) -> Optional[str]:
     mol = Chem.MolFromSmiles(smiles)
     if mol is None:
         return None
-    return _mol_to_smiles_without_atommap(mol, canonical=True)
+    return mol_to_smiles_without_atommap(mol, canonical=True)
 
 
+@lru_cache(maxsize=50000)
 def get_core_structure(smiles: str) -> Optional[str]:
     mol = Chem.MolFromSmiles(smiles)
     rw = Chem.RWMol(mol)
@@ -278,15 +322,15 @@ def get_core_structure(smiles: str) -> Optional[str]:
     return Chem.MolToSmiles(core, canonical=True)
 
 def get_attachment_points(mol_smiles: str, fragment_smiles: str) -> List[int]:
-    frag_info = _decompose_with_bond_ids(mol_smiles)
-    remove_idx = _find_fragment_in_decomp(frag_info, fragment_smiles)
-    required = _collect_partner_isos(frag_info, remove_idx)
+    frag_info = decompose_with_bond_ids(mol_smiles)
+    remove_idx = find_fragment_in_decomp(frag_info, fragment_smiles)
+    required = collect_partner_isos(frag_info, remove_idx)
     return [partner_iso for _bid, partner_iso in required]
 
-def _extract_isos(smiles: str) -> List[int]:
+def extract_isos(smiles: str) -> List[int]:
     return [int(m) for m in re.findall(r"\[(\d+)\*]", str(smiles))]
 
-def _can_match_isos(rep_isos: List[int], req_isos: List[int]) -> bool:
+def can_match_isos(rep_isos: List[int], req_isos: List[int]) -> bool:
     if len(rep_isos) < len(req_isos):
         return False
     used = [False] * len(rep_isos)
@@ -295,7 +339,7 @@ def _can_match_isos(rep_isos: List[int], req_isos: List[int]) -> bool:
         if i >= len(req_isos):
             return True
         for j, v in enumerate(rep_isos):
-            if used[j] or not _are_compatible(v, req_isos[i]):
+            if used[j] or not are_compatible(v, req_isos[i]):
                 continue
             used[j] = True
             if dfs(i + 1):
@@ -305,20 +349,62 @@ def _can_match_isos(rep_isos: List[int], req_isos: List[int]) -> bool:
     return dfs(0)
 
 
+def attach_vec_matrix(df: pd.DataFrame, vec_matrix: np.ndarray) -> pd.DataFrame:
+    object.__setattr__(df, "_candidate_vec_matrix", vec_matrix.astype(np.float32, copy=False))
+    return df
+
+
+def get_vec_matrix(df: pd.DataFrame) -> Optional[np.ndarray]:
+    vec_matrix = getattr(df, "_candidate_vec_matrix", None)
+    if isinstance(vec_matrix, np.ndarray) and vec_matrix.shape[0] == len(df):
+        return vec_matrix
+    return None
+
+
+def read_fragment_library(path: str, name: str) -> FragmentLibrary:
+    if not os.path.exists(path):
+        raise FileNotFoundError(f"Fragment library not found: {path}")
+
+    with open(path, "rb") as fh:
+        payload = pickle.load(fh)
+
+    fp = np.ascontiguousarray(payload["fp"], dtype=np.uint8)
+    smiles = np.asarray(payload["smiles"], dtype=object)
+    if fp.ndim != 2 or fp.shape[0] != smiles.shape[0]:
+        raise ValueError(f"{path}: fp matrix shape {fp.shape} does not match {smiles.shape[0]} fragments.")
+
+    return FragmentLibrary(
+        name=name,
+        smiles=smiles,
+        canonical=np.asarray(payload["canonical"], dtype=object),
+        isos=[tuple(int(v) for v in row) for row in payload["isos"]],
+        n_attach=np.asarray(payload["n_attach"], dtype=np.int16),
+        fp=fp,
+    )
+
+
+@lru_cache(maxsize=None)
+def load_fragment_library(frag_type: str) -> FragmentLibrary:
+    return read_fragment_library(library_path(frag_type), frag_type)
+
+
+@lru_cache(maxsize=None)
+def candidate_fragments(frag_type: str, required: Tuple[int, ...]) -> pd.DataFrame:
+    library = load_fragment_library(frag_type)
+
+    rows = np.flatnonzero(library.n_attach == len(required))
+    if required and rows.size:
+        rows = rows[[
+            can_match_isos(list(library.isos[i]), list(required)) for i in rows
+        ]]
+
+    result = pd.DataFrame({
+        "smiles": library.smiles[rows],
+        "canonical": library.canonical[rows],
+    }).reset_index(drop=True)
+    attach_vec_matrix(result, library.fp[rows].astype(np.float32))
+    return result
+
+
 def get_candidate_fragments(frag_type: str, brics_nums: List[int]) -> pd.DataFrame:
-    script_dir = os.path.dirname(os.path.abspath(__file__))
-    project_root = os.path.dirname(os.path.dirname(script_dir))
-    path = os.path.join(project_root, "fragments", f"{frag_type}.csv")
-
-    df = pd.read_csv(path)[["smiles"]].copy()
-    df["smiles"] = df["smiles"].astype(str)
-    df["isos"] = df["smiles"].map(_extract_isos)
-    df["n_attach"] = df["isos"].map(len)
-    df["vec"] = df["smiles"].map(mol_to_fp)
-
-    required = [int(x) for x in brics_nums]
-    mask = df["n_attach"] == len(required)
-    if required:
-        mask &= df["isos"].map(lambda isos: _can_match_isos(isos, required))
-
-    return df.loc[mask, ["smiles", "vec"]].reset_index(drop=True)
+    return candidate_fragments(frag_type, tuple(sorted(int(x) for x in brics_nums)))
